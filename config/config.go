@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"os"
+	"strings"
 
 	"gopkg.in/yaml.v3"
 )
@@ -39,19 +40,21 @@ type STRMConfig struct {
 	URLHashID              string `yaml:"url_hash_id"`
 	FullSyncIntervalMin    int    `yaml:"full_sync_interval_min"`
 	IncrementalIntervalMin int    `yaml:"incremental_interval_min"`
+	AuditIntervalMin       int    `yaml:"audit_interval_min"`
 	SyncNFO                bool   `yaml:"sync_nfo"`
 	SyncImages             bool   `yaml:"sync_images"`
 	SyncSubtitles          bool   `yaml:"sync_subtitles"`
 	SubtitleLazyLoad       bool   `yaml:"subtitle_lazy_load"` // true = download subtitles on-demand when video is played, false = download during sync
-	RateLimit              int    `yaml:"rate_limit"`          // Max requests per second during sync, 0 = unlimited
+	SubtitlePublicPath     string `yaml:"subtitle_public_path"`
+	RateLimit              int    `yaml:"rate_limit"` // Max requests per second during sync, 0 = unlimited
 }
 
 type Config struct {
 	Server       ServerConfig        `yaml:"server"`
-	ServerGroups []ServerGroupConfig  `yaml:"server_groups"`
-	HealthCheck  HealthCheckConfig    `yaml:"health_check"`
-	STRM         STRMConfig           `yaml:"strm"`
-	DBPath       string               `yaml:"db_path"`
+	ServerGroups []ServerGroupConfig `yaml:"server_groups"`
+	HealthCheck  HealthCheckConfig   `yaml:"health_check"`
+	STRM         STRMConfig          `yaml:"strm"`
+	DBPath       string              `yaml:"db_path"`
 }
 
 func Load(path string) (*Config, error) {
@@ -82,12 +85,25 @@ func Load(path string) (*Config, error) {
 		cfg.STRM.Mode = "302"
 	}
 
+	if cfg.STRM.SubtitlePublicPath == "" {
+		cfg.STRM.SubtitlePublicPath = "/subtitle"
+	}
+
 	if cfg.STRM.ProxyURL == "" {
 		cfg.STRM.ProxyURL = fmt.Sprintf("http://localhost:%d", cfg.Server.Port)
 	}
 
 	if cfg.STRM.RateLimit == 0 {
 		cfg.STRM.RateLimit = 50 // default: 50 requests per second
+	}
+
+	normalizedSubtitlePath, err := normalizePublicPath(cfg.STRM.SubtitlePublicPath)
+	if err != nil {
+		return nil, fmt.Errorf("invalid strm.subtitle_public_path: %w", err)
+	}
+	cfg.STRM.SubtitlePublicPath = normalizedSubtitlePath
+	if cfg.STRM.SubtitlePublicPath == "/strm" || strings.HasPrefix(cfg.STRM.SubtitlePublicPath, "/strm/") {
+		return nil, fmt.Errorf("strm.subtitle_public_path must not use /strm because it conflicts with STRM management routes")
 	}
 
 	// Auto-generate URL hash ID from proxy_url if not configured
@@ -127,4 +143,19 @@ func Load(path string) (*Config, error) {
 	}
 
 	return &cfg, nil
+}
+
+func normalizePublicPath(value string) (string, error) {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return "", fmt.Errorf("path cannot be empty")
+	}
+	if !strings.HasPrefix(value, "/") {
+		value = "/" + value
+	}
+	value = strings.TrimRight(value, "/")
+	if value == "" || value == "/" {
+		return "", fmt.Errorf("path must not be root '/'")
+	}
+	return value, nil
 }

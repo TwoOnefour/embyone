@@ -5,6 +5,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"sort"
 	"sync"
 	"time"
 
@@ -17,14 +18,24 @@ import (
 
 // SyncResult holds the result of a sync operation.
 type SyncResult struct {
-	Added      int    `json:"added"`
-	Removed    int    `json:"removed,omitempty"`
-	Total      int    `json:"total,omitempty"`
-	Sources    int    `json:"sources,omitempty"`
-	NFOSynced  int    `json:"nfo_synced,omitempty"`
-	SubsSynced int    `json:"subs_synced,omitempty"`
-	ImgSynced  int    `json:"img_synced,omitempty"`
-	Error      string `json:"error,omitempty"`
+	Added           int    `json:"added"`
+	Removed         int    `json:"removed,omitempty"`
+	Total           int    `json:"total,omitempty"`
+	Sources         int    `json:"sources,omitempty"`
+	NFOSynced       int    `json:"nfo_synced,omitempty"`
+	SubsSynced      int    `json:"subs_synced,omitempty"`
+	ImgSynced       int    `json:"img_synced,omitempty"`
+	DeletionSkipped bool   `json:"deletion_skipped,omitempty"`
+	Error           string `json:"error,omitempty"`
+}
+
+// AuditResult reports differences between local STRM files and tracked DB resources.
+type AuditResult struct {
+	OutputDir       string   `json:"output_dir"`
+	LocalSTRMCount  int      `json:"local_strm_count"`
+	DBResourceCount int      `json:"db_resource_count"`
+	LocalOnly       []string `json:"local_only,omitempty"`
+	DBOnly          []string `json:"db_only,omitempty"`
 }
 
 // SyncStatus holds the overall sync status.
@@ -182,17 +193,20 @@ func (s *STRMSyncService) FullSync() (*SyncResult, error) {
 		items []strm.MediaItem
 	}
 	var allGroupItems []groupItemsEntry
+	inventoryComplete := true
 
 	for _, group := range s.groupMgr.All() {
 		provider, err := s.getProviderForGroup(group)
 		if err != nil {
 			log.Printf("[STRMSync] Warning: group %s unavailable: %v", group.Name, err)
+			inventoryComplete = false
 			continue
 		}
 
 		libraries, err := provider.ListLibraries()
 		if err != nil {
 			log.Printf("[STRMSync] Warning: failed to list libraries for group %s: %v", group.Name, err)
+			inventoryComplete = false
 			continue
 		}
 
@@ -201,6 +215,7 @@ func (s *STRMSyncService) FullSync() (*SyncResult, error) {
 			libItems, err := provider.ListItems(lib.ID)
 			if err != nil {
 				log.Printf("[STRMSync] Warning: failed to list items for %s/%s: %v", group.Name, lib.Name, err)
+				inventoryComplete = false
 				continue
 			}
 			log.Printf("[STRMSync] Group %s / Library %s: %d items", group.Name, lib.Name, len(libItems))
@@ -211,8 +226,8 @@ func (s *STRMSyncService) FullSync() (*SyncResult, error) {
 	}
 
 	// Phase 2: Deduplicate across groups using MatchKey
-	resourceMap := make(map[string]strm.MediaItem)   // matchKey -> representative item
-	sourceMap := make(map[string][]sourceInfo)        // matchKey -> sources
+	resourceMap := make(map[string]strm.MediaItem) // matchKey -> representative item
+	sourceMap := make(map[string][]sourceInfo)     // matchKey -> sources
 
 	for _, gi := range allGroupItems {
 		for _, item := range gi.items {
@@ -239,18 +254,27 @@ func (s *STRMSyncService) FullSync() (*SyncResult, error) {
 
 	// Remove resources that no longer exist on any server
 	removed := 0
-	for mk, rec := range existingResources {
-		if !currentMatchKeys[mk] {
-			if err := strm.RemoveSTRMFile(s.outputDir, rec.RelPath); err != nil {
-				log.Printf("[STRMSync] Warning: failed to remove %s.strm: %v", rec.RelPath, err)
-			} else {
+	if inventoryComplete {
+		for mk, rec := range existingResources {
+			if !currentMatchKeys[mk] {
+				if err := strm.RemoveSTRMFile(s.outputDir, rec.RelPath); err != nil {
+					if !os.IsNotExist(err) {
+						log.Printf("[STRMSync] Warning: failed to remove %s.strm: %v", rec.RelPath, err)
+						continue
+					}
+					log.Printf("[STRMSync] STRM file already absent during removal: %s.strm", rec.RelPath)
+				} else {
+					log.Printf("[STRMSync] Removed: %s.strm", rec.RelPath)
+				}
+				if err := s.store.DeleteMediaResource(rec.ResourceID); err != nil {
+					log.Printf("[STRMSync] Warning: failed to delete resource from store: %v", err)
+					continue
+				}
 				removed++
-				log.Printf("[STRMSync] Removed: %s.strm", rec.RelPath)
-			}
-			if err := s.store.DeleteMediaResource(rec.ResourceID); err != nil {
-				log.Printf("[STRMSync] Warning: failed to delete resource from store: %v", err)
 			}
 		}
+	} else {
+		log.Printf("[STRMSync] Warning: skipping delete phase because full sync inventory is incomplete")
 	}
 
 	// Phase 5: Generate STRM files for new resources + update sources for all
@@ -339,13 +363,14 @@ func (s *STRMSyncService) FullSync() (*SyncResult, error) {
 	}
 
 	result := &SyncResult{
-		Added:      added,
-		Removed:    removed,
-		Total:      len(resourceMap),
-		Sources:    sourcesCount,
-		NFOSynced:  nfoSynced,
-		ImgSynced:  imgSynced,
-		SubsSynced: subsSynced,
+		Added:           added,
+		Removed:         removed,
+		Total:           len(resourceMap),
+		Sources:         sourcesCount,
+		NFOSynced:       nfoSynced,
+		ImgSynced:       imgSynced,
+		SubsSynced:      subsSynced,
+		DeletionSkipped: !inventoryComplete,
 	}
 
 	s.mu.Lock()
@@ -535,6 +560,44 @@ func (s *STRMSyncService) IncrementalSync() (*SyncResult, error) {
 	return result, nil
 }
 
+// AuditSTRMInventory compares local STRM files with tracked DB resources without querying upstream.
+func (s *STRMSyncService) AuditSTRMInventory() (*AuditResult, error) {
+	localPaths, err := strm.ExistingSTRMFiles(s.outputDir)
+	if err != nil {
+		return nil, fmt.Errorf("failed to scan local strm files: %w", err)
+	}
+
+	dbPaths, err := s.store.GetAllResourceRelPaths()
+	if err != nil {
+		return nil, fmt.Errorf("failed to load tracked resource paths: %w", err)
+	}
+
+	localOnly := make([]string, 0)
+	for relPath := range localPaths {
+		if !dbPaths[relPath] {
+			localOnly = append(localOnly, relPath)
+		}
+	}
+
+	dbOnly := make([]string, 0)
+	for relPath := range dbPaths {
+		if !localPaths[relPath] {
+			dbOnly = append(dbOnly, relPath)
+		}
+	}
+
+	sort.Strings(localOnly)
+	sort.Strings(dbOnly)
+
+	return &AuditResult{
+		OutputDir:       s.outputDir,
+		LocalSTRMCount:  len(localPaths),
+		DBResourceCount: len(dbPaths),
+		LocalOnly:       localOnly,
+		DBOnly:          dbOnly,
+	}, nil
+}
+
 type sourceInfo struct {
 	groupName string
 	item      strm.MediaItem
@@ -637,15 +700,18 @@ func (s *STRMSyncService) syncMetadataForItems(items []strm.MediaItem, sourceMap
 		if s.options.SyncSubtitles && len(detail.Subtitles) > 0 {
 			resourceID := item.ResourceID()
 			if s.options.SubtitleLazyLoad {
-				// Lazy load mode: only store subtitle metadata in DB, don't download
+				// Lazy load mode: store subtitle metadata and create sidecar placeholders.
 				for _, sub := range detail.Subtitles {
 					if err := s.store.UpsertSubtitle(resourceID, sub.Index, sub.Language, sub.Codec, sub.DisplayTitle, sub.MediaSourceID); err != nil {
 						log.Printf("[STRMSync] Warning: failed to store subtitle metadata for %s: %v", item.Name, err)
 					} else {
+						if err := ensureSubtitlePlaceholder(s.outputDir, relPath, sub.Language, sub.Codec); err != nil {
+							log.Printf("[STRMSync] Warning: failed to create subtitle placeholder for %s: %v", item.Name, err)
+						}
 						subCount++
 					}
 				}
-				log.Printf("[STRMSync] Stored %d subtitle metadata entries for %s (lazy load)", len(detail.Subtitles), item.Name)
+				log.Printf("[STRMSync] Stored %d subtitle metadata entries and placeholders for %s (lazy load)", len(detail.Subtitles), item.Name)
 			} else {
 				// Immediate mode: download subtitle files now
 				for _, sub := range detail.Subtitles {
@@ -712,7 +778,7 @@ func (s *STRMSyncService) setIncrementalSyncResult(result *SyncResult) {
 	}
 }
 
-func (s *STRMSyncService) StartScheduler(fullIntervalMin, incrementalIntervalMin int) {
+func (s *STRMSyncService) StartScheduler(fullIntervalMin, incrementalIntervalMin, auditIntervalMin int) {
 	if fullIntervalMin > 0 {
 		go func() {
 			ticker := time.NewTicker(time.Duration(fullIntervalMin) * time.Minute)
@@ -737,6 +803,29 @@ func (s *STRMSyncService) StartScheduler(fullIntervalMin, incrementalIntervalMin
 			}
 		}()
 		log.Printf("[STRMSync] Incremental sync scheduled every %d minutes", incrementalIntervalMin)
+	}
+
+	if auditIntervalMin > 0 {
+		go func() {
+			ticker := time.NewTicker(time.Duration(auditIntervalMin) * time.Minute)
+			defer ticker.Stop()
+			for range ticker.C {
+				result, err := s.AuditSTRMInventory()
+				if err != nil {
+					log.Printf("[STRMSync] Scheduled audit failed: %v", err)
+					continue
+				}
+				log.Printf("[STRMSync] Scheduled audit: local_strm=%d, db_resources=%d, local_only=%d, db_only=%d",
+					result.LocalSTRMCount, result.DBResourceCount, len(result.LocalOnly), len(result.DBOnly))
+				if len(result.LocalOnly) > 0 {
+					log.Printf("[STRMSync] Scheduled audit local_only sample: %s", formatAuditSample(result.LocalOnly, 5))
+				}
+				if len(result.DBOnly) > 0 {
+					log.Printf("[STRMSync] Scheduled audit db_only sample: %s", formatAuditSample(result.DBOnly, 5))
+				}
+			}
+		}()
+		log.Printf("[STRMSync] Audit scheduled every %d minutes", auditIntervalMin)
 	}
 }
 
@@ -863,11 +952,14 @@ func (s *STRMSyncService) MetadataSync(force bool) (*SyncResult, error) {
 		// Sync Subtitles
 		if s.options.SyncSubtitles && len(detail.Subtitles) > 0 {
 			if s.options.SubtitleLazyLoad {
-				// Lazy load mode: only store subtitle metadata in DB
+				// Lazy load mode: store subtitle metadata and create sidecar placeholders.
 				for _, sub := range detail.Subtitles {
 					if err := s.store.UpsertSubtitle(rec.ResourceID, sub.Index, sub.Language, sub.Codec, sub.DisplayTitle, sub.MediaSourceID); err != nil {
 						log.Printf("[STRMSync] Warning: failed to store subtitle metadata for %s: %v", rec.Name, err)
 					} else {
+						if err := ensureSubtitlePlaceholder(s.outputDir, rec.RelPath, sub.Language, sub.Codec); err != nil {
+							log.Printf("[STRMSync] Warning: failed to create subtitle placeholder for %s: %v", rec.Name, err)
+						}
 						subCount++
 					}
 				}
@@ -1044,4 +1136,49 @@ func (s *STRMSyncService) getAnyProvider() (*strm.EmbyProvider, error) {
 		}
 	}
 	return nil, fmt.Errorf("no healthy server group available")
+}
+
+func formatAuditSample(items []string, limit int) string {
+	if len(items) == 0 || limit <= 0 {
+		return ""
+	}
+	if len(items) <= limit {
+		return fmt.Sprintf("%v", items)
+	}
+	return fmt.Sprintf("%v ... (+%d more)", items[:limit], len(items)-limit)
+}
+
+func ensureSubtitlePlaceholder(outputDir, relPath, language, codec string) error {
+	langTag := strm.SubtitleLanguageTag(language)
+	ext := strm.SubtitleExtension(codec)
+	subPath := filepath.Join(outputDir, fmt.Sprintf("%s.%s.%s", relPath, langTag, ext))
+
+	if info, err := os.Stat(subPath); err == nil && !info.IsDir() {
+		return nil
+	} else if err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("failed to stat subtitle placeholder %s: %w", subPath, err)
+	}
+
+	if err := os.MkdirAll(filepath.Dir(subPath), 0755); err != nil {
+		return fmt.Errorf("failed to create subtitle placeholder directory: %w", err)
+	}
+
+	if err := os.WriteFile(subPath, subtitlePlaceholderContent(ext), 0644); err != nil {
+		return fmt.Errorf("failed to write subtitle placeholder %s: %w", subPath, err)
+	}
+
+	return nil
+}
+
+func subtitlePlaceholderContent(ext string) []byte {
+	switch ext {
+	case "ass":
+		return []byte("[Script Info]\nScriptType: v4.00+\nWrapStyle: 0\nPlayResX: 384\nPlayResY: 288\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Default,Arial,20,&H00FFFFFF,&H000000FF,&H00000000,&H64000000,0,0,0,0,100,100,0,0,1,2,0,2,10,10,10,1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:00.01,Default,,0,0,0,, \n")
+	case "srt":
+		return []byte("1\n00:00:00,000 --> 00:00:00,001\n \n")
+	case "vtt":
+		return []byte("WEBVTT\n\n00:00.000 --> 00:00.001\n \n")
+	default:
+		return []byte("")
+	}
 }

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"strings"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -33,11 +34,11 @@ type MediaResourceRecord struct {
 
 // ResourceSourceRecord represents a source for a media resource on a specific server.
 type ResourceSourceRecord struct {
-	ResourceID   string `json:"resource_id"`
-	ServerGroup  string `json:"server_group"`
-	EmbyItemID   string `json:"emby_item_id"`
-	MediaURL     string `json:"media_url"`
-	Status       string `json:"status"` // "active", "unavailable"
+	ResourceID  string `json:"resource_id"`
+	ServerGroup string `json:"server_group"`
+	EmbyItemID  string `json:"emby_item_id"`
+	MediaURL    string `json:"media_url"`
+	Status      string `json:"status"` // "active", "unavailable"
 }
 
 // SubtitleRecord represents subtitle metadata for a media resource.
@@ -230,6 +231,30 @@ func (s *Store) GetMediaResourceByID(resourceID string) (*MediaResourceRecord, e
 		return nil, err
 	}
 	return &rec, nil
+}
+
+// GetMediaResourceByRelPath finds a resource by its relative path.
+func (s *Store) GetMediaResourceByRelPath(relPath string) (*MediaResourceRecord, error) {
+	candidates := []string{relPath}
+	alt := alternatePathSeparators(relPath)
+	if alt != relPath {
+		candidates = append(candidates, alt)
+	}
+
+	for _, candidate := range candidates {
+		row := s.db.QueryRow(`SELECT resource_id, rel_path, name, type, match_key FROM media_resources WHERE rel_path = ?`, candidate)
+
+		var rec MediaResourceRecord
+		if err := row.Scan(&rec.ResourceID, &rec.RelPath, &rec.Name, &rec.Type, &rec.MatchKey); err != nil {
+			if err == sql.ErrNoRows {
+				continue
+			}
+			return nil, err
+		}
+		return &rec, nil
+	}
+
+	return nil, nil
 }
 
 // GetAllResourceRelPaths returns a set of all tracked relative paths.
@@ -558,6 +583,13 @@ func parseTime(s string) (time.Time, error) {
 		}
 	}
 	return time.Time{}, fmt.Errorf("cannot parse time: %s", s)
+}
+
+func alternatePathSeparators(value string) string {
+	if strings.Contains(value, `\`) {
+		return strings.ReplaceAll(value, `\`, "/")
+	}
+	return strings.ReplaceAll(value, "/", `\`)
 }
 
 // MarshalResult serializes a result object to JSON string.

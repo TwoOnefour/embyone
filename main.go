@@ -71,7 +71,7 @@ func main() {
 
 	// Create controllers
 	urlHashID := cfg.STRM.URLHashID
-	proxyCtrl := controller.NewProxyController(groupMgr, embySvc, urlHashID)
+	proxyCtrl := controller.NewProxyController(groupMgr, embySvc, urlHashID, cfg.STRM.SubtitlePublicPath)
 
 	// Setup STRM sync if enabled
 	var strmCtrl *controller.STRMController
@@ -85,31 +85,38 @@ func main() {
 		strmSyncSvc := service.NewSTRMSyncService(groupMgr, embySvc, cfg.STRM.OutputDir, cfg.STRM.ProxyURL, urlHashID, cfg.STRM.Mode, syncOpts, db, cfg.STRM.RateLimit)
 		strmCtrl = controller.NewSTRMController(strmSyncSvc)
 
-		strmSyncSvc.StartScheduler(cfg.STRM.FullSyncIntervalMin, cfg.STRM.IncrementalIntervalMin)
+		strmSyncSvc.StartScheduler(cfg.STRM.FullSyncIntervalMin, cfg.STRM.IncrementalIntervalMin, cfg.STRM.AuditIntervalMin)
 
-		// Setup subtitle lazy-load service if enabled
-		if cfg.STRM.SyncSubtitles && cfg.STRM.SubtitleLazyLoad {
+		// Setup subtitle service for subtitle file serving and optional lazy loading.
+		if cfg.STRM.SyncSubtitles {
 			var rateLimiter *rate.Limiter
 			if cfg.STRM.RateLimit > 0 {
 				rateLimiter = rate.NewLimiter(rate.Limit(cfg.STRM.RateLimit), cfg.STRM.RateLimit)
 			}
 			subtitleSvc := service.NewSubtitleService(groupMgr, embySvc, db, cfg.STRM.OutputDir, rateLimiter)
 			proxyCtrl.SetSubtitleService(subtitleSvc)
-			log.Printf("[Main] Subtitle lazy-load enabled: subtitles will be downloaded on-demand during playback")
+			log.Printf("[Main] Subtitle file handler enabled at %s", cfg.STRM.SubtitlePublicPath)
+			if cfg.STRM.SubtitleLazyLoad {
+				log.Printf("[Main] Subtitle lazy-load enabled: subtitles will be downloaded on-demand during playback")
+				log.Printf("[Main] Warning: subtitle_lazy_load=true requires Jellyfin subtitle requests to be mapped to %s (for example, rewrite /strm/*.ass to %s/*.ass via Caddy)", cfg.STRM.SubtitlePublicPath, cfg.STRM.SubtitlePublicPath)
+			}
 		}
 
-		log.Printf("[Main] STRM sync enabled (mode: %s, output: %s, proxy_url: %s, url_hash_id: %s)", cfg.STRM.Mode, cfg.STRM.OutputDir, cfg.STRM.ProxyURL, urlHashID)
+		log.Printf("[Main] STRM sync enabled (mode: %s, output: %s, proxy_url: %s, url_hash_id: %s, subtitle_public_path: %s)", cfg.STRM.Mode, cfg.STRM.OutputDir, cfg.STRM.ProxyURL, urlHashID, cfg.STRM.SubtitlePublicPath)
 		if cfg.STRM.FullSyncIntervalMin > 0 {
 			log.Printf("[Main] STRM full sync every %d minutes", cfg.STRM.FullSyncIntervalMin)
 		}
 		if cfg.STRM.IncrementalIntervalMin > 0 {
 			log.Printf("[Main] STRM incremental sync every %d minutes", cfg.STRM.IncrementalIntervalMin)
 		}
+		if cfg.STRM.AuditIntervalMin > 0 {
+			log.Printf("[Main] STRM audit every %d minutes", cfg.STRM.AuditIntervalMin)
+		}
 		log.Printf("[Main] STRM sync will NOT run on startup. Use POST /strm/sync/full to trigger manually.")
 	}
 
 	// Setup router
-	handler := router.Setup(proxyCtrl, strmCtrl, urlHashID)
+	handler := router.Setup(proxyCtrl, strmCtrl, urlHashID, cfg.STRM.SubtitlePublicPath)
 
 	// Start server
 	addr := fmt.Sprintf(":%d", cfg.Server.Port)

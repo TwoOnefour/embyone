@@ -9,7 +9,7 @@ import (
 )
 
 // Setup registers all routes and returns the configured HTTP handler.
-func Setup(proxyCtrl *controller.ProxyController, strmCtrl *controller.STRMController, urlHashID string) http.Handler {
+func Setup(proxyCtrl *controller.ProxyController, strmCtrl *controller.STRMController, urlHashID string, subtitlePublicPath string) http.Handler {
 	mux := http.NewServeMux()
 
 	// Health check endpoint
@@ -21,16 +21,17 @@ func Setup(proxyCtrl *controller.ProxyController, strmCtrl *controller.STRMContr
 		mux.HandleFunc("/strm/sync/incremental", strmCtrl.HandleIncrementalSync)
 		mux.HandleFunc("/strm/sync/metadata", strmCtrl.HandleMetadataSync)
 		mux.HandleFunc("/strm/sync/nfo", strmCtrl.HandleNFOReload)
+		mux.HandleFunc("/strm/sync/audit", strmCtrl.HandleAuditSync)
 		mux.HandleFunc("/strm/status", strmCtrl.HandleSyncStatus)
 	}
 
 	// Stream proxy mode: /p/{resourceID}/stream (reverse proxy with zero-copy)
 	mux.HandleFunc("/p/", proxyCtrl.HandleStreamProxy)
 
-	// Subtitle proxy: /subtitle/{resourceID}/{index}.{ext} (on-demand subtitle serving)
-	mux.HandleFunc("/subtitle/", proxyCtrl.HandleSubtitleProxy)
+	// Subtitle sidecar proxy: {subtitlePublicPath}/{relPath}.{lang}.{ext}
+	mux.HandleFunc(subtitlePublicPath+"/", proxyCtrl.HandleSubtitleProxy)
 	if urlHashID != "" {
-		mux.HandleFunc("/"+urlHashID+"/subtitle/", proxyCtrl.HandleSubtitleProxy)
+		mux.HandleFunc("/"+urlHashID+subtitlePublicPath+"/", proxyCtrl.HandleSubtitleProxy)
 	}
 
 	// Resource-based routing: /resource/{resourceID}/stream (302 redirect mode)
