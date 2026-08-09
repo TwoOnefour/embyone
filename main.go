@@ -117,7 +117,6 @@ func main() {
 
 	// Setup router
 	handler := router.Setup(proxyCtrl, strmCtrl, urlHashID, cfg.STRM.SubtitlePublicPath)
-
 	// Start server
 	addr := fmt.Sprintf(":%d", cfg.Server.Port)
 	log.Printf("[Main] Starting EmbyOne on %s", addr)
